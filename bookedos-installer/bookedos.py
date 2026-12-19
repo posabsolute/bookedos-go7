@@ -59,7 +59,7 @@ if __name__ == "__main__":
     # wholedisk.py imports this module as "bookedos": one module, so its errors are this file's errors
     sys.modules.setdefault("bookedos", sys.modules[__name__])
 
-VERSION = "3.17"
+VERSION = "3.22"
 HERE = Path(__file__).resolve().parent
 # The kit a person downloads shows only the starters, README.md, backups and logs at its top; this file, the tests and
 # the payload sit in its installer-files folder. What the person keeps (backups, logs, the fetched loader, resume
@@ -573,6 +573,42 @@ def devinfo_unlocked(blob: bytes):
     return {0: False, 1: True}.get(blob[13])          # any other value is not a lock state this installer knows
 
 
+def devinfo_critical(blob: bytes):
+    """The byte after is_unlocked: whether the bootloader's own partitions may be written from fastboot ("critical
+    unlocked"). True/False, or None when it is not a value this installer knows. It decides nothing here: the tablet
+    starts BookedOS on is_unlocked alone (2026-12-09, a user's Go 7 with 01 00 there installed and started), and this
+    installer writes over its own connection, never through fastboot. It is logged so a report shows the whole state."""
+    if len(blob) < 16 or blob[:13] != b"ANDROID-BOOT!":
+        return None
+    return {0: False, 1: True}.get(blob[14])
+
+
+def lock_words(blob: bytes) -> str:
+    """The lock state in words for the log: both flags, and a state fastboot would not leave by itself."""
+    u, c = devinfo_unlocked(blob), devinfo_critical(blob)
+    if u is None:
+        return "not readable"
+    say = {True: "yes", False: "no", None: "unknown value"}
+    odd = " (critical unlocked on a locked bootloader: an unusual pair, and still locked)" if (u is False and c) else ""
+    return f"unlocked {say[u]}, critical unlocked {say[c]}{odd}"
+
+
+# What a locked tablet's owner is told, in every place the installer finds one: what was read, what this installer
+# does not do, and what it needs. Nothing about what Boox supports: that is not ours to state (review 2026-12-09).
+LOCKED_HELP = ("This installer never unlocks a bootloader, and nothing was changed.",
+               "Go 7s have been seen both unlocked and locked as they come out of the box. BookedOS installs on an",
+               "unlocked Go 7 that runs the Boox firmware this release names.",
+               "",
+               "You can still Back up this tablet from the menu while it is locked; that only reads it.",
+               "",
+               "Unlocking is the owner's own step and it ERASES the tablet. What Install needs is the ordinary unlocked",
+               "state ('fastboot flashing unlock' after turning on OEM unlocking in Boox's Developer options); it does",
+               "not require the separate critical unlock. Some Go 7s that ship locked will not take the unlock command",
+               "at all until their bootloader has been modified first, over EDL: that is an advanced step, specific to",
+               "those units, with a real risk of bricking the tablet, and this installer does not do it for you.",
+               "Once the tablet reports its bootloader unlocked, start this installer again.")
+
+
 def vbmeta_flags(blob: bytes):
     """The flags of an AVB vbmeta header (0: verified boot on; 2 or 3: verification off), or None."""
     if len(blob) < 124 or blob[:4] != b"AVB0":
@@ -584,7 +620,9 @@ def clear_bcb(block: bytes) -> bytes:
     """misc starts with Android's bootloader_message (2048 bytes: command, status, recovery, stage,
     reserved). A pending command there ("boot-recovery ... --wipe_data") would send the first start
     into recovery: those 2048 bytes are zeroed, the rest (the vendor's) is kept."""
-    if len(block) >= 2048 and any(block[:32]):
+    if len(block) >= 2048 and (block[:32].split(b"\0", 1)[0] or block[64:832].split(b"\0", 1)[0]):
+        # the command (as before), or arguments for the recovery system alone (3.18): the text up to its first NUL, as
+        # the install check reads it. Bytes after that NUL are nobody's command and are left alone (review round 4).
         return bytes(2048) + block[2048:]
     return block
 
@@ -790,7 +828,9 @@ def usb_library_detail() -> dict:
     try:
         ctypes.CDLL(str(lib))
     except OSError as e:
-        return {"missing": False, "detail": f"{lib.name} did not load ({arch}): {e}"[:400]}
+        # macOS puts its reason last, after the same long path three times: say it first (cut off in a log, 2026-12-16)
+        why = "macOS blocked it as a downloaded file; " if "disallowed by system policy" in str(e) else ""
+        return {"missing": False, "detail": f"{lib.name} did not load ({arch}): {why}{e}"[:900]}
     return {"missing": False, "detail": f"{lib.name} loads, but the USB library could not start ({arch})"}
 
 
@@ -1355,11 +1395,21 @@ class Edl:
         if not p:
             self.no_adb = True   # asked once and declined (or no network): the cable steps remain
             return ""
+        self.adb_started = True
         try:
             r = subprocess.run([str(p)] + list(args), capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired):
             return ""
         return (r.stdout + r.stderr).replace("\r", "")
+
+    def adb_stop(self):
+        """Stops the adb server the look for the device started (3.20). Left running, it greets the freshly written
+        system at its first start with "Allow USB debugging?", and Android does not start the setup screen behind that
+        question, so BookedOS's own first-start check found no home screen running and its check code said not well
+        (clean-room install 2026-12-12)."""
+        if getattr(self, "adb_started", False) or self.adb_runner:
+            self._adb("kill-server", timeout=20)
+            self.adb_started = False
 
     def adb_to_edl(self) -> str:
         """'sent' when the device was told to restart into EDL mode; else 'unauthorized', 'many', 'other', 'refused'
@@ -1368,7 +1418,7 @@ class Edl:
         lines = [l for l in out.splitlines()[1:] if l.strip() and not l.startswith("*")]
         ready = [l.split("\t")[0] for l in lines if l.endswith("\tdevice")]
         waiting = [l for l in lines if l.endswith("\tunauthorized")]
-        if len(ready) > 1 or (ready and waiting):
+        if len(ready) > 1 or (ready and len(lines) > len(ready)):     # 3.18: any other entry at all, also an offline one
             # also one allowed device beside one still asking: the allowed one may be another reader, and the Go 7 the
             # one waiting for its answer (review 2026-12-06)
             states = sorted(l.split("\t")[-1].strip() for l in lines)     # the states only: never a serial number
@@ -1391,15 +1441,22 @@ class Edl:
         return "sent"
 
     def wait(self, timeout=1800, cable_after=90) -> bool:
+        try:
+            return self._wait(timeout, cable_after)
+        finally:
+            self.adb_stop()
+
+    def _wait(self, timeout, cable_after) -> bool:
         ui = self.ui
         ui.head("Connect the device")
         ui.say(ADB_STEPS)
         t0, last = time.time(), None
         adb_state, cable_shown, sent_at = None, False, None
+        mixed = False      # more than one Android device was listed: this wait switches no device by itself any more
         pnp_at, helped = t0, False   # helped: the driver steps were shown in this wait (once, review item 8)
         while time.time() - t0 < timeout:
             seen = self.present()
-            if not seen.get("edl") and not seen.get("dump") and seen.get("adb") and adb_state != "sent":
+            if not seen.get("edl") and not seen.get("dump") and seen.get("adb") and adb_state != "sent" and not mixed:
                 state = self.adb_to_edl()
                 if state == "sent":
                     sent_at = time.time()
@@ -1407,7 +1464,10 @@ class Edl:
                     if state == "unauthorized":
                         ui.info("allow USB debugging on the device's screen ...")
                     elif state == "many":
-                        ui.bad("more than one Android device is connected: leave only the Go 7 plugged in")
+                        # this wait ends here: the device a later look finds would not be one the owner chose in this
+                        # run (review rounds 8 and 9)
+                        ui.bad("more than one Android device is connected. Leave only the Go 7 plugged in, then choose this again.")
+                        return False
                     elif state == "other":
                         ui.bad("the device on USB is not a Boox: leave only the Go 7 plugged in")
                 adb_state = state
@@ -1431,6 +1491,14 @@ class Edl:
                 if driver not in (None, "absent", "winusb"):
                     self.access_help(f"Windows lists the device (driver: {driver}) but the USB library does not", driver=driver)
                     helped = True
+            if seen.get("edl") and seen.get("adb"):
+                # a device in EDL mode AND an Android device: two devices (one that was sent into EDL mode is no longer
+                # an Android device on USB), and the one in EDL mode may not be the one meant (review rounds 3 and 4)
+                # this wait ends here: which device a later look would find is not the owner's choice any more (review
+                # rounds 7 and 8: the first could leave USB and the other take its place)
+                ui.bad("one device is in EDL mode and another Android device is connected. Unplug the one you are not")
+                ui.bad("working on, then choose this again.")
+                return False
             if seen.get("edl_count", 1) > 1:
                 if last != "many":
                     ui.bad("more than one device is in EDL mode on this computer: unplug all but the one to work on")
@@ -1741,7 +1809,9 @@ class Edl:
         got = twice()
         if isinstance(got, str):
             return got
-        if any(got[:32]) and clear_command:
+        def waiting(block):      # the command, or arguments for the recovery system alone (as devstate.bcb_verdict)
+            return bool(block[:32].split(b"\0", 1)[0] or block[64:832].split(b"\0", 1)[0])
+        if waiting(got) and clear_command:
             if ask is not None and not ask():
                 return "a recovery command is pending in misc and was not cleared"
             want = clear_bcb(got[:4096]) + got[4096:]
@@ -1756,7 +1826,7 @@ class Edl:
             if got != want:
                 return "misc did not read back as written"
             self.ui.info("a recovery command was waiting in the backup (such as a factory reset); it was not run")
-        if any(got[:32]):
+        if waiting(got):
             return "a recovery command is pending in misc (it would run at the next start)"
         return None
 
@@ -2389,7 +2459,8 @@ class Restore:
         if fm.get("kind") == "whole-device" and (fm.get("capture") or {}).get("coherence") == 2:
             import anyfw          # a backup the one-connection installer made: any slot, same unit only
             with KeepAwake():
-                return anyfw.Recover(self.env, ui, self.edl, folder, SITE, LOADER_SHA, USB_VID, PID_EDL).run()
+                return anyfw.Recover(self.env, ui, self.edl, folder, SITE, LOADER_SHA, USB_VID, PID_EDL,
+                                     roots=[self.root]).run()
         if fm.get("kind") == "whole-device":
             return self.whole(folder)
         m = verify_backup(folder, ui)
@@ -2406,6 +2477,17 @@ class Restore:
         ui.say(f"\n  The backup: {describe(m)}")
         live = self.edl.connect(need_userdata=m["partitions"][USERDATA]["size"] if has_ud else None)
         if not live:
+            return False
+        import anyfw
+        unit = (self.edl.identity or {}).get("emmc", "")
+        mine = {Path(folder).resolve()}
+        others = [p for p in anyfw.outstanding_all([self.root, Path(folder).parent], unit) if p.resolve() not in mine]
+        left = others[-1] if others else None
+        if left is not None:
+            # a backup of some partitions cannot finish a whole-device write that stopped halfway (round 3: asked before
+            # the first write, not only before the restart)
+            ui.bad(f"an install or a restore of the whole device stopped before it finished (backup {left.name}); nothing was written.")
+            ui.bad("Choose Restore a backup and pick that backup.")
             return False
         same = same_device(m.get("device_id"), self.edl.identity)
         if same is False:
@@ -2609,6 +2691,18 @@ class Restore:
         """Rule B: restart only after the whole Restore finished on this connection, and only from a state that starts:
         slot A read positively, misc read twice and equal, no recovery command pending. Otherwise no restart."""
         ui = self.ui
+        if not whole:
+            # a backup of some partitions cannot finish a whole-device write that stopped halfway (review 2026-12-09)
+            import anyfw
+            unit = (self.edl.identity or {}).get("emmc", "")
+            mine = {Path(folder).resolve()} if folder else set()
+            others = [p for p in anyfw.outstanding_all([self.root] + ([Path(folder).parent] if folder else []), unit)
+                      if p.resolve() not in mine]
+            left = others[-1] if others else None
+            if left is not None:
+                ui.bad(f"The device was NOT restarted: an install or a restore of the whole device stopped before it finished (backup {left.name}).")
+                ui.bad("Choose Restore a backup and pick that backup.")
+                return False
         scratch = (folder or self.edl.workdir) / ".misc.tmp"
         self.edl.workdir.mkdir(parents=True, exist_ok=True)
         slot = (whole or {}).get("active_slot")
@@ -2669,7 +2763,7 @@ class Heal:
             lines = [l for l in out.splitlines()[1:] if l.strip() and not l.startswith("*")]
             ready = [l.split("\t")[0] for l in lines if l.endswith("\tdevice")]
             waiting = [l for l in lines if l.endswith("\tunauthorized")]
-            if len(ready) > 1 or (ready and waiting):
+            if len(ready) > 1 or (ready and len(lines) > len(ready)):     # 3.18: any other entry at all, also an offline one
                 # also one allowed device beside one still asking: the allowed one may not be the one meant
                 ui.bad("more than one Android device is connected; leave only the Go 7 plugged in")
                 return False
@@ -2996,7 +3090,8 @@ class Upgrade:
                 unlocked = devinfo_unlocked(blob.read_bytes()) if got else None
             if unlocked is False:
                 ui.bad("this device's bootloader is LOCKED. Installing BookedOS on it would leave it unable to start.")
-                ui.info("nothing was changed")
+                for line in LOCKED_HELP:
+                    ui.info(line)
                 return False
             if unlocked is None:
                 ui.bad("could not read the bootloader's lock state; nothing was changed")
@@ -3419,6 +3514,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="BookedOS installer for the Boox Go 7")
     ap.add_argument("--dry-run", action="store_true", help="every job against a pretend device; nothing real is touched")
     ap.add_argument("--no-colour", action="store_true")
+    ap.add_argument("--no-update-check", action="store_true", help="do not look for a newer installer at start")
     args = ap.parse_args(argv)
     log_path = LOGS / f"session-{time.strftime('%Y%m%d-%H%M%S')}.log"
     ui = Ui(colour=False if args.no_colour else None, log_path=log_path)
@@ -3435,6 +3531,13 @@ def main(argv=None) -> int:
     if not lock.acquire():
         ui.bad("another BookedOS installer window is already running; use that one (or close it first)")
         return 1
+    if not args.dry_run and not args.no_update_check:
+        import selfupdate
+        if selfupdate.check(ui, VERSION, HERE, STATE, PAYLOAD, profile_keys()[0]):
+            lock.release()
+            ui.close()
+            return subprocess.call([sys.executable, "-I", "-W", "ignore", str(HERE / "bookedos.py"), *argv, "--no-update-check"],
+                                   cwd=str(HERE))
     try:
         if args.dry_run:
             with tempfile.TemporaryDirectory() as td:

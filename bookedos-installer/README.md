@@ -65,14 +65,16 @@ shows the menu.
    unattended.
 1. **Back up the device.** Three kinds, none of which changes anything on the device:
    - **The whole tablet, byte for byte** (the safest): every byte of its storage, the system,
-     the firmware, its factory calibration and your personal data. 1 hour 15 minutes to 2 hours
-     15 minutes; it takes 4 GB on the computer for a nearly empty device, up to about 55 GB for a
+     the firmware, its factory calibration and your personal data. About 15 minutes for a nearly
+     empty device, about an hour for a full one; it takes 4 GB on the computer for a nearly empty device, up to about 55 GB for a
      full one. A dropped
      cable costs one part: run the same backup again and it carries on.
    - **The system and your personal data** (apps, settings, notes, books).
    - **The system only**: about 7 minutes.
-   Every part is checked byte for byte: read twice, both reads must agree, and the stored copy
-   is checked once more before the backup is called complete.
+   Every part is checked byte for byte: the device computes a checksum of its own storage and
+   every piece copied must match it (where it cannot, every piece is read twice and both reads
+   must agree). Pieces the checksum shows to be empty are not copied over the cable. The stored
+   copy is checked once more before the backup is called complete.
 2. **Restore a backup.** Puts a backup back onto the device it was taken from: a whole-tablet
    backup brings back every byte, the device exactly as it was. It checks every file of the
    backup first, compares the device with the backup, writes only what differs, and checks
@@ -145,6 +147,10 @@ only onto the device it was taken from: the personal data is encrypted by the de
 - `installer-files/`: everything below.
 - `bookedos.py`: the installer. `wholedisk.py`: the whole-tablet backup and restore it uses
   (it also runs on its own: `python3 wholedisk.py backup <folder>`, `restore <folder>`).
+- At start the installer looks for a newer version of itself at ota.bookedos.dev. When one is out for this
+  same kit, it fetches the new installer code, checks every file against a note signed with BookedOS's pinned
+  key, keeps the old files in `.state/`, and starts the new one. When the newer one needs a newer kit, it
+  says so and carries on. No connection changes nothing. `--no-update-check` skips the look.
 - The device loader the EDL tool needs is not in the folder: on first start the installer fetches it (asking
   first) from B. Kerler's public loader collection at a fixed commit, keeps it in `.tools/` only if its SHA-256
   matches, or uses a copy with that SHA-256 put in this folder.

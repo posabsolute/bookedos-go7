@@ -38,6 +38,8 @@ GO7_CLASSES = {
 # leftover bytes after the end of an image. The whole-partition hashes are still taken: they go into the report as
 # evidence, and they are how the install proves afterwards that it changed nothing it should not.
 EVIDENCE_CLASSES = ("retained_identity", "retained_unused")
+# The images that are the bootloader chain itself: a difference there gets its own words (see run, step 5).
+BOOTLOADER_PARTS = frozenset(("abl", "xbl", "xbl_config"))
 HASHED_LOGICAL = ("vendor", "odm")
 AVB_PARTS_HASH = ("boot", "dtbo", "recovery")
 AVB_PARTS_TREE = ("vendor", "odm", "system", "system_ext", "product")
@@ -165,10 +167,19 @@ def release_parts(release: dict) -> dict:
 def match_release(releases: list, ota: dict):
     """(every release whose every image is on the tablet byte for byte, None) or ([], (the nearest release, the images
     that differ from it)). `ota` is {image: {str(length): sha256 of that many bytes at the start of the running slot's
-    partition}}."""
+    partition}}. The bootloader chain (BOOTLOADER_PARTS) never decides a match: it is slot-specific and can differ
+    between slots and between units even when genuine (installer 3.19, a user's report: stock abl_a and abl_b differed
+    on one tablet, so the single pinned image can match only one of them; a tablet that otherwise qualifies but runs the
+    other slot was then refused for its bootloader alone). BookedOS never writes it, and it is
+    verified by the SoC at boot rather than by Boox's AVB here, so a host-side hash match could only gate on equality
+    with one captured unit's bytes and refused healthy ones. Its hash is kept as evidence (components.retained). The
+    install never writes the bootloader, so it cannot damage one, and Restore returns the tablet to its exact pre-install
+    state (it does not repair a bootloader that was already bad). A host hash pin never proved the tablet would boot;
+    only a successful first boot, which the install code checks on the tablet, does."""
     full, near = [], None
     for r in releases:
-        miss = sorted(b for b, (n, sha) in release_parts(r).items() if ota.get(b, {}).get(str(n)) != sha)
+        miss = sorted(b for b, (n, sha) in release_parts(r).items()
+                      if b not in BOOTLOADER_PARTS and ota.get(b, {}).get(str(n)) != sha)
         if not miss:
             full.append(r)
         elif near is None or len(miss) < len(near[1]):
@@ -197,7 +208,8 @@ class _MetaFs:
         self.view = devstate.Ext4View(self.fs)
 
 
-def run(read, disk_bytes: int, profile: dict, payload_id: str, progress=lambda *_: None) -> Admission:
+def run(read, disk_bytes: int, profile: dict, payload_id: str, progress=lambda *_: None,
+        note=lambda *_: None) -> Admission:
     a = Admission()
     read = sector_reader(read, limit=disk_bytes)
     # 1. the partition table: both copies, the exact layout, the classes, one active successful slot
@@ -220,8 +232,10 @@ def run(read, disk_bytes: int, profile: dict, payload_id: str, progress=lambda *
     # 2. control state: misc, then the metadata filesystem (clean, no update records, no BookedOS guard, no DSU)
     st = devstate.decode_misc(pr["misc"](0, by["misc"]["size"]))
     a.facts["misc"] = {k: st[k] for k in ("bcb_command", "vab", "challenge_range_zero", "challenge_range_ours")}
-    for why in (devstate.bcb_verdict(st, profile.get("misc_harmless", [])),
-                devstate.vab_verdict(st, profile.get("vab_idle", [[2, "none"]]))):
+    waiting = devstate.bcb_verdict(st, profile.get("misc_harmless", []))
+    a.facts["pending_command"] = bool(waiting)      # the caller keeps it: no restart into it, whatever a later read says
+    note("pending_command", bool(waiting))          # at once: a stop later in this check must not lose it
+    for why in (waiting, devstate.vab_verdict(st, profile.get("vab_idle", [[2, "none"]]))):
         if why:
             a.refuse(why)
     if not st["challenge_range_zero"] and not st["challenge_range_ours"]:   # an earlier BookedOS install's check is fine
@@ -298,7 +312,9 @@ def run(read, disk_bytes: int, profile: dict, payload_id: str, progress=lambda *
         if name in ("super", "userdata"):
             continue
         base = name[:-len(s)] if name.endswith(s) else ""
-        pins = lengths.get(base, ()) if base and base not in HASHED_LOGICAL else ()
+        # the bootloader chain is not compared against the release (see match_release); its whole-partition hash is still
+        # taken below and kept as evidence, and the live-vs-backup read-back still covers it
+        pins = lengths.get(base, ()) if base and base not in HASHED_LOGICAL and base not in BOOTLOADER_PARTS else ()
         whole, first = hashes_of(pr[name], by[name]["size"], pins)
         a.hashes[name] = whole
         if classes.get(name) in EVIDENCE_CLASSES:

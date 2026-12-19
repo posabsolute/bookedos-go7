@@ -141,11 +141,13 @@ BOOKED_APPS = ((READER_APK, "BookedReader"), (NOTES_APK, "BookedNotes"), (KEYBOA
 # 1.4.4 (2026-12-04): no check code notification, the setup screen shows it; was 1.4.3 d0b7173b89c3
 # 1.4.5 (2026-12-05): the zstd decoder reads a block header in the last three bytes of its input buffer (the first
 # 1.1.8 could not be unpacked), and the page waits 90 minutes for an install, not 15; was 1.4.4 001383681725
-UPDATER_APK = f"{BASE}/apps/updater/dist/bookedupdater-1.4.5.apk"
+# 1.4.6 (2026-12-09): a start that is not well says why: the reason's number in the installer's check code, and the
+# Updates page names it after an update is undone; was 1.4.5 b2fffb37f6c3
+UPDATER_APK = f"{BASE}/apps/updater/dist/bookedupdater-1.4.6.apk"
 # 1.2.0 was 5da143b8: (system updates, module guard,
 # Settings' Google Play system update row), on the unit since 17.0.10; the 1.0 the June rebake had (d068f88e) is
 # superseded (2026-11-11); the frozen 1.0 in the rebake folder keeps its own pin in PINNED
-UPDATER_PIN = "b2fffb37f6c3"
+UPDATER_PIN = "f9d73a6d1b29"
 UPDATER_SYS = f"{BASE}/apps/updater/system"
 EARLYGUARD = f"{UPDATER_SYS}/earlyguard/bookedos-earlyguard"     # static, built by tools/gsi/build-earlyguard.sh
 BOOXCHARGER_SH = f"{BASE}/tools/epdbridge/booxcharger.sh"            # off-mode charging frame, called by booxboot.rc
@@ -356,7 +358,22 @@ CP4A_INPUTS = f"{BASE}/downloads/gsi/cp4a-inputs-20261114"
 # 2026-12-04: epdbridge f5ebc87d92da: button page turns always reach the glass, Manual refresh only is respected. Was 250a634a41c9.
 # 2026-12-04: EpdSettings b1492a5ca975 (0.1.16): a tap on the top edge strip goes to the app under it. Was ea59c9158d22.
 # 2026-12-04b: EpdSettings 6d5df7c550c8 (0.1.17): the top-edge tap is repeated until it reaches the app. Was b1492a5ca975.
-CP4A_INPUT_PINS = {"epdbridge": "f5ebc87d92da", "EpdSettings.apk": "6d5df7c550c8", "BookedKeyboard.apk": "66033a20157d",
+# 2026-12-09: EpdSettings c8e22bc6f4b8 (0.1.18): answers a gallery pick with the photo picker (PickPictureActivity; Wallpaper & style
+# stopped at Choose a photo). Was 6d5df7c550c8.
+# 2026-12-12: epdbridge 844866f5260a, EpdSettings 7610aaa7cf8b (0.1.19): the stock 4.3.1 refresh modes (Regal / HD / Speed) are the
+# default, the earlier refreshes behind Settings > Refresh > Experimental refreshes (design notes kept privately,
+# checked on the Go 7). Were f5ebc87d92da, c8e22bc6f4b8.
+# 2026-12-14: epdbridge 2fdd49c2f6b7: keeps Chromium's command-line switch for Java renderers in place
+# (/data/local/tmp/chrome-command-line plus debug_app); Brave 1.101 ignored the cached pref and showed blank pages. Was 844866f5260a.
+# 2026-12-14b: epdbridge bdfa196af783: every volume button press and hold is a step on our panel (am start VolumeActivity
+# --ei dir); no raw volume key reaches Android, which drew its own dialog when our panel closed on its timer as a press
+# arrived. Was 2fdd49c2f6b7.
+# 2026-12-14c: epdbridge 6bfb8b943a5d, EpdSettings 77578215cca6 (0.1.20): Regal offered to system apps too (the owner:
+# "give all three"; stock 4.3.1 gave them HD and Speed only). Were bdfa196af783, 7610aaa7cf8b.
+# 2026-12-15: epdbridge c1fea5f9bd58, EpdSettings ec826fb9438c (0.1.21): our Fast and Auto beside Regal, HD and Speed; on the Quick
+# Panel a tap picks a mode until the app is left, a hold saves it as the app's default; a fresh install starts in Regal
+# (stock_system / stock_other in epd.conf.default). Were 6bfb8b943a5d, 77578215cca6.
+CP4A_INPUT_PINS = {"epdbridge": "c1fea5f9bd58", "EpdSettings.apk": "ec826fb9438c", "BookedKeyboard.apk": "66033a20157d",
                    "BookedReader.apk": "9004003255e5",   # 2026-11-18: Status Line Options rebuilt (was 4300cc186578).   # 2026-11-17b: the contents show a bookmark on the chapter holding it, Libby and local books (was d5370cc315f7). 2026-11-17: Libby contents list the chapters inside a file (The Curious Incident), chapter numbers told from numbered lists by their markup (was 2a1a57f86316). 2026-11-16: Libby covers fetched after linking, Jump to bookmark from the first look (was bd3e202a75fc). 2026-11-14: Libby footnotes, menu X, Text sheet X, menu paint then clean, shelf return + open end on the dark table, covers deep-cleaned row by row
                    "BookedNotes.apk": "459d75fd1129",   # 2026-11-14: dark notes, finished-stroke picture, undo/erase pictures; lasso pen-down fast update, dotted lasso icon
                    "BookedClock.apk": "d030a415f399",   # 2026-11-14: the themed (dock) icon without its box, as are E-Ink Settings, reader and notes
@@ -1291,6 +1308,16 @@ def main():
             reader_v2 = checked_reader(_READER_V2, _READER_SHA, f"{CP4A_INPUTS}/BookedReader.apk", AAPT2)
             print(OK + f"Reader V2 verified for the BookedReader slot: {reader_v2}")
         print(OK + f"CP4A inputs: epdbridge and E-Ink Settings from {CP4A_INPUTS}, both match their pins")
+    if lineage:
+        # No gallery app in this image (LINEAGE_REMOVE_DIRS), so "pick a picture from the gallery" must have an answer of
+        # ours, or an app that asks without checking stops (2026-12-09: Wallpaper & style > Choose a photo, a user's report).
+        _tree = subprocess.run([AAPT2, "dump", "xmltree", "--file", "AndroidManifest.xml", settings_apk], capture_output=True, text=True).stdout
+        _at = _tree.find("PickPictureActivity")
+        _pick = _tree[_at:_tree.find("E: activity", _at + 1) if _tree.find("E: activity", _at + 1) > 0 else len(_tree)] if _at >= 0 else ""
+        for _want in ("android.intent.action.PICK", "android.intent.category.DEFAULT", "image/*", "vnd.android.cursor.dir/image"):
+            if _want not in _pick:
+                sys.exit(BAD + f"E-Ink Settings does not answer a gallery pick ({_want} missing from PickPictureActivity): Wallpaper & style would stop at Choose a photo")
+        print(OK + "E-Ink Settings answers a gallery pick of pictures (PickPictureActivity)")
     if lineage:
         if hashlib.sha256(open(NOTES_APK_LINEAGE, "rb").read()).hexdigest()[:12] != NOTES_LINEAGE_PIN:
             sys.exit(BAD + f"{NOTES_APK_LINEAGE} does not match its pin {NOTES_LINEAGE_PIN}; rebuild or re-pin deliberately")
