@@ -11,7 +11,7 @@ From a clone of this fork, fetch the release and make a separate worktree. Repla
 git fetch https://github.com/bookedos/bookedos-go7.git main
 git worktree add -b codex/adaptive-next ../bookedos-adaptive-next FETCH_HEAD
 cd ../bookedos-adaptive-next
-git cherry-pick -x 22e1c58 f651262 40da0eb
+git cherry-pick -x 22e1c58 f651262 40da0eb 01df037
 ```
 
 | Commit | What to keep |
@@ -19,6 +19,7 @@ git cherry-pick -x 22e1c58 f651262 40da0eb
 | `22e1c58` | Native E-Ink Settings switch, bridge policy and controller replay from [PR #14](https://github.com/bookedos/bookedos-go7/pull/14) |
 | `f651262` | Optional Quick Panel tile with the standard selected appearance |
 | `40da0eb` | Quick Panel transition handling, rejection of stale display frames and regression tests |
+| `01df037` | Check the live buffer before the flash and reject moving copies of the previous screen |
 
 Check the target first. Omit any changes it already includes. Resolve conflicts against the new display rules or use `git cherry-pick --abort` to stop. Do not replay these commits on a branch that already contains them. The patch series was tested against upstream `ea49635`.
 
