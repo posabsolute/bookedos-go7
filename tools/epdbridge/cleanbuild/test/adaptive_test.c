@@ -33,7 +33,7 @@ static void parse_settings(const char *text) {
 /* Exercise real stock resolution, refresh_rect and controller records.
    Test timestamps are synthetic, not measurements of the glass. */
 static void switch_to(const char *pkg) {
-    if (quick_enabled && strcmp(fg_pkg, pkg)) quick_focus(pkg);
+    if (strcmp(fg_pkg, pkg)) refresh_handoff(pkg);
     strcpy(fg_pkg, pkg);
     stock_refresh_fg();
 }
@@ -334,7 +334,7 @@ static void replay_handoff(void) {
     calls = 0;
     strcpy(fg_pkg, HOME_LAUNCHER);
     switch_input(665, 0);
-    memset(prev_blk, 3*17, sizeof prev_blk);
+    memset(prev_blk, 7*17, sizeof prev_blk);
     memset(cur_blk, 255, sizeof cur_blk);
     quick_source(touch_down_at);
     switch_to("org.example.other");
@@ -400,6 +400,55 @@ static void replay_handoff(void) {
     quick_tick(now(), 1);
     assert(calls == 6 && quick.spent && record[5].update_mode);
     assert(!quick_hold_settle(now()));
+}
+static void replay_panel_exit(void) {
+    calls = 0;
+    test_time = 684;
+    strcpy(fg_pkg, "com.bookedos.epdsettings");
+    own_ui = quick_panel_front = 1;
+    switch_full_next = want_clean = scrolled_since_clean = 1;
+    settled_send = refuse = 1;
+    assert(refresh_rect(WAVE_GC16, 1, 0, 0, SCREEN_W, SCREEN_H) < 0);
+    assert(switch_full_next && want_clean && scrolled_since_clean);
+    refuse = 0;
+    assert(!refresh_rect(WAVE_GC16, 1, 0, 0, SCREEN_W, SCREEN_H));
+    assert(!switch_full_next && !want_clean && !scrolled_since_clean);
+    settled_send = calls = 0;
+    switch_input(685, 1);
+    memset(prev_blk, 213, sizeof prev_blk);
+    memcpy(cur_blk, prev_blk, sizeof cur_blk);
+    quick_source(touch_down_at);
+    switch_to(HOME_LAUNCHER);
+    own_ui = 0;
+    assert(quick_active() && !late_full_at);
+    last_frame = test_time += .014;
+    quick_tick(now(), 1);
+    assert(!calls && pending && !quick.spent);
+    memset(cur_blk, 155, sizeof cur_blk);
+    last_frame = test_time += .028;
+    quick_tick(now(), 1);
+    assert(calls == 1 && record[0].update_mode == UPD_FULL);
+    test_time += .65;
+    settled_send = 1;
+    memcpy(cur_blk, switch_before, sizeof cur_blk);
+    assert(!refresh_rect(WAVE_GC16, 0, 0, 0, SCREEN_W, SCREEN_H) && calls == 1);
+    memset(cur_blk, 177, sizeof cur_blk);
+    assert(!refresh_rect(WAVE_GC16, 0, 0, 0, SCREEN_W, SCREEN_H));
+    assert(calls == 2 && !record[1].update_mode);
+    settled_send = 0;
+    for (int i = 0; i < 3; i++) {
+        strcpy(fg_pkg, "com.bookedos.epdsettings");
+        own_ui = 1;
+        quick_panel_front = i != 0;
+        secure_now = i == 1;
+        quick_enabled = i != 2;
+        switch_to(HOME_LAUNCHER);
+        assert(!quick.focus && late_full_at == test_time + 1);
+        late_full_at = 0;
+        secure_now = own_ui = 0;
+    }
+    quick_enabled = 1;
+    puts("Quick Panel exit, stale source and fallback replay passed.");
 }
 static void replay_adaptive_scroll(void) {
     test_time = 700;
@@ -483,6 +532,7 @@ int main(void) {
     replay_redraw_guard();
     replay_switch_ring();
     replay_handoff();
+    replay_panel_exit();
     replay_adaptive_scroll();
     puts("Adaptive refresh replay passed.");
 }

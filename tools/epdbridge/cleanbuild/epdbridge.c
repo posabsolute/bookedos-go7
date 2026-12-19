@@ -67,6 +67,8 @@ static struct quick_switch {
 } quick;
 static int light_big(unsigned w, unsigned h, unsigned sw, unsigned sh);
 static void quick_focus(const char *pkg);
+static void refresh_handoff(const char *pkg);
+static int quick_panel_front;
 static int quick_active(void);
 static int quick_light(void);
 static int quick_drop_redraw(double t, int full, unsigned l, unsigned y, unsigned w, unsigned h);
@@ -5569,6 +5571,8 @@ static void handle_event(const char *line) {
         if (strcmp(pkg, "com.android.systemui") && !ime_pkg && strncmp(cls, "keyguard=", 9)) {
             /* the enhancement rule follows the real app window (shade and keyboard keep the app's) */
             { int was = own_list_front();
+              if (!strcmp(pkg, "com.bookedos.epdsettings"))
+                  quick_panel_front = strstr(cls, "QuickPanelActivity") != NULL;
               snprintf(enh_fg_pkg, sizeof enh_fg_pkg, "%s", pkg); snprintf(enh_fg_cls, sizeof enh_fg_cls, "%s", cls); enh_resolve();
               if (was != own_list_front()) apply_mode(fg_mode); }   /* own_list_front: the time zone list is not one of our pages */
             {   /* reading_location: is a book in front? */
@@ -5641,9 +5645,8 @@ static void handle_event(const char *line) {
         if (strcmp(pkg, fg_pkg) != 0 || m != fg_mode) {
             if (fg_mode == MODE_LIVE && m != MODE_LIVE && !in_keyguard && !stock_pinned) want_clean = 1;   /* the finder's A2 residue: one clean on leaving it (under stock the rule was never in force) */
             if (fg_pkg[0] && strcmp(pkg, fg_pkg) != 0 && !in_keyguard && (clean_on_switch == 2 || (clean_on_switch == 1 && a2_ghost))) want_clean = 1;
-            if (!strcmp(fg_pkg, "com.bookedos.epdsettings") && strcmp(pkg, fg_pkg) != 0 && !(cfg_wake_clean && screen_off)) late_full_at = now() + 1.0;   /* leaving our page: the status and nav bars slide back in over ~0.65 s after the app's first paint */
             if (strcmp(fg_pkg, "com.bookedos.epdsettings") && !strcmp(pkg, "com.bookedos.epdsettings")) switch_full_next = 1;   /* arriving on one of our pages: its first settled paint clears whatever was on the glass */
-            if (quick_enabled && strcmp(fg_pkg, pkg)) quick_focus(pkg);
+            if (strcmp(fg_pkg, pkg)) refresh_handoff(pkg);
             snprintf(fg_pkg, sizeof fg_pkg, "%s", pkg); fg_mode = m; owned_apply(); apply_mode(m); eng_on_fg(now(), pkg); switch_quiet_until = now() + switch_quiet_ms / 1000.0;
             fg_event_at = now();
             fprintf(stderr, "epdbridge: foreground %s -> %s (event)\n", pkg, mode_names[m]); light_fg_at = now(); type_down_low = 0; type_prev_at = 0; type_owed = 0; type_plain_du = 0; kb_owed = 0; td_owed = 0;   /* a new app: not typing; the old field's cleanup, keys' band and deferred page are moot (the switch has its own clean; a late keys' DU drew a second full clean, 2026-10-26) */ if (dark_early_ok() || light_early_ok()) dark_early_until = now() + 0.9;
@@ -6757,8 +6760,7 @@ static void foreground_tick(void) {
     if (strcmp(pkg, fg_pkg) != 0 || m != fg_mode) {
         if (fg_mode == MODE_LIVE && m != MODE_LIVE && !in_keyguard && !stock_pinned) want_clean = 1;   /* the finder's A2 residue: one clean on leaving it (under stock the rule was never in force) */
         if (!keyguard && !in_keyguard && fg_pkg[0] && strcmp(pkg, fg_pkg) != 0 && (clean_on_switch == 2 || (clean_on_switch == 1 && a2_ghost))) want_clean = 1;
-        if (!strcmp(fg_pkg, "com.bookedos.epdsettings") && strcmp(pkg, fg_pkg) != 0 && !(cfg_wake_clean && screen_off)) late_full_at = now() + 1.0;
-        if (quick_enabled && strcmp(fg_pkg, pkg)) quick_focus(pkg);
+        if (strcmp(fg_pkg, pkg)) refresh_handoff(pkg);
         snprintf(fg_pkg, sizeof fg_pkg, "%s", pkg); fg_mode = m; owned_apply(); apply_mode(m); eng_on_fg(now(), pkg); switch_quiet_until = now() + switch_quiet_ms / 1000.0;
         fprintf(stderr, "epdbridge: foreground %s -> %s\n", pkg, mode_names[m]); light_fg_at = now(); type_down_low = 0; type_prev_at = 0; type_owed = 0; type_plain_du = 0; kb_owed = 0; td_owed = 0;   /* a new app: not typing; the old field's cleanup, keys' band and deferred page are moot (the switch has its own clean; a late keys' DU drew a second full clean, 2026-10-26) */
     }
@@ -10051,14 +10053,18 @@ static int quick_app(const char *pkg) {
        The pen owner and system overlays have separate display contracts. */
     return !stock_passing(pkg) && !owned_pkg(pkg);
 }
-static int quick_light(void) {
-    return !clean_manual && !in_keyguard && !own_ui && !owned_lock && !secure_guard_on() &&
+static int quick_panel_source(void) {
+    return quick_panel_front && !strcmp(fg_pkg, "com.bookedos.epdsettings");
+}
+static int quick_light_from(int panel) {
+    return !clean_manual && !in_keyguard && (!own_ui || panel) && !owned_lock && !secure_guard_on() &&
         !screen_off && !sleeping && !panel_final && !boot_hold && !sysui_front && !shade_open &&
         !night_theme_now() && !sys_dark_on() && !dark_page_mode && !cur_invert && !cur_dark &&
         !pen_down && !pen_hover && !STROKING && !PLOTTER_OWNS && !live_mode &&
         !want_full && !flash_owed && !late_full_at && !stock_union_full && !vfy_cut &&
         !wipe_owed && !ink_owed && !dc_stage && dc_l < 0 && !suw_clean_until;
 }
+static int quick_light(void) { return quick_light_from(0); }
 static double adaptive_finished_up;
 static int adaptive_scroll_scope(void) {
     return quick_enabled && cfg_stock_drag_speed &&
@@ -10096,12 +10102,24 @@ static int switch_rotation;
 static unsigned switch_serial;
 static void quick_source(double t) {
     switch_down = 0;
-    if (!quick_light() || !have_prev || regions != 2 ||
+    if (!quick_light_from(quick_panel_source()) || !have_prev || regions != 2 ||
         BW > BW_MAX || BH > BH_MAX || SCREEN_W % BLK || SCREEN_H % BLK) return;
     switch_serial = switch_serial_counter;
     switch_rotation = PANEL_ROT;
     memcpy(switch_before, prev_blk, BW * BH);
     switch_down = t;
+}
+/* The focus callback can beat the compositor. Compare with the screen
+   sampled at the start of this contact even for frames after focus. */
+static int quick_source_known(void) {
+    return switch_down > 0 && switch_down == touch_down_at &&
+        switch_rotation == PANEL_ROT && have_prev && BW <= BW_MAX && BH <= BH_MAX;
+}
+static int quick_source_changed(void) {
+    int n = 0;
+    for (int i = 0; i < BW * BH; i++)
+        n += abs((int)switch_before[i] - cur_blk[i]) >= 24;
+    return n * 16 >= BW * BH;
 }
 /* The first full pass can deliberately drive unchanged paper black.
    Keep adaptive scoring for changed destination pixels in partial mode. */
@@ -10197,6 +10215,11 @@ static int quick_launch_reset(const struct ering_slot *r) {
 static int quick_drop_redraw(double t, int full, unsigned l, unsigned y, unsigned w, unsigned h) {
     if (!quick_partial_window(t) || !light_big(w, h, SCREEN_W, SCREEN_H)) return 0;
     struct ebc_update box = {.left = l, .top = y, .width = w, .height = h};
+    /* A late source buffer must not put the previous page back over
+       the destination. Limit this to an exact return during the guard. */
+    if (!full && quick.have_grid && quick_source_known() &&
+        !memcmp(switch_before, cur_blk, BW * BH) &&
+        memcmp(quick_grid, switch_before, BW * BH)) return 1;
     if (!full && quick_changed(&box)) return 0;
     if (cfg_send_trace) fprintf(stderr, "epdbridge: switch_flash skipped redraw %u,%u %ux%u full=%d after %.1f ms\n",
                                 l, y, w, h, full, (t - quick.redraw_at) * 1000);
@@ -10213,9 +10236,21 @@ static int quick_nav_hold(double t) {
     return t_down || t - t_last_ev < QUICK_ICON_S ||
         (dirty && last_frame >= touch_down_at && t - last_frame < 0.18);
 }
+/* Both foreground detectors must retire the same optional bar repaint.
+   The panel is a light overlay. Keep the regular Settings, protected
+   content, wake and manual paths untouched. */
+static void refresh_handoff(const char *pkg) {
+    if (quick_enabled) quick_focus(pkg);
+    if (!strcmp(fg_pkg, "com.bookedos.epdsettings")) {
+        if (!(cfg_wake_clean && screen_off) && !(quick_enabled && quick_panel_source() && quick.focus))
+            late_full_at = now() + 1.0;
+        quick_panel_front = 0;
+    }
+}
 static void quick_focus(const char *pkg) {
     double t = now();
-    if (!quick_app(pkg) || !quick_app(fg_pkg) || !quick_light()) {
+    int panel = quick_panel_source();
+    if (!quick_app(pkg) || (!panel && !quick_app(fg_pkg)) || !quick_light_from(panel)) {
         quick.focus = 0;
         return;
     }
@@ -10301,14 +10336,8 @@ static void quick_tick(double t, int scanned) {
     }
     /* A launcher tap can deliver the new buffer just before focus.
        Reject a pressed icon or a stale scan even if pending spans the panel. */
-    if (before_focus || probe) {
-        if (BW > BW_MAX || BH > BH_MAX || !have_prev) return;
-        int n = 0;
-        for (int i = 0; i < BW * BH; i++)
-            n += abs((int)switch_before[i] - cur_blk[i]) >= 24;
-        if (n * 16 < BW * BH) {
-            return;
-        }
+    if (before_focus || probe || quick_source_known()) {
+        if (!quick_source_known() || !quick_source_changed()) return;
     }
     /* A rejected compositor frame is not a submission. On launcher
        handoff allow a newer light frame inside the original deadline.
@@ -11153,6 +11182,14 @@ static int refresh_rect(int wave, int full, unsigned left, unsigned top, unsigne
     }
     if (!r && !dark_wave && u.width >= SCREEN_W * 9 / 10 && u.height >= SCREEN_H * 9 / 10)
         quick_note_redraw(ti0);
+    /* The panel's first accepted full already covers the switch and
+       idle clean. Retire those requests only, never a repair or wake. */
+    if (!r && quick_enabled && own_ui && quick_panel_source() && u.update_mode &&
+        !u.left && !u.top && u.width == SCREEN_W && u.height == SCREEN_H &&
+        !dark_wave && send_src < 0 && (settled_send || cleanup_sending) &&
+        quick_light_from(1)) {
+        switch_full_next = want_clean = scrolled_since_clean = 0;
+    }
     if (r == 0 && !u.update_mode && scroll_finish && u.waveform_mode == WAVE_GLR16NM) {
         adaptive_finished_up = scroll_up;
     }
