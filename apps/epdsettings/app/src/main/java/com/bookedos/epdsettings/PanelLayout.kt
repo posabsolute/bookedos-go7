@@ -17,6 +17,7 @@ enum class PanelItem(val key: String, val title: String, val row: Boolean) {
     WIFI("wifi", "Wi-Fi", false),
     BLUETOOTH("bt", "Bluetooth", false),
     AIRPLANE("airplane", "Airplane", false),
+    ADAPTIVE("adaptive", "Adaptive", false),
     CLEAN("clean", "Clean", false),
     EINK("eink", "E-Ink", false),
     SLEEP("sleep", "Sleep", false),

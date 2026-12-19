@@ -9,6 +9,14 @@ import org.junit.Test
 class PanelLayoutTest {
     private val nearby = "tile:com.google.android.gms/com.google.android.gms.nearby.sharing.SharingTileService"
 
+    @Test fun adaptiveIsAnOptionalTile() {
+        assertTrue(PanelItem.ADAPTIVE in PanelLayout.hidden(PanelLayout.DEFAULT))
+        val items = PanelLayout.parse("adaptive,clean,adaptive")
+        assertEquals(listOf("adaptive", "clean"), items)
+        assertEquals(listOf(items), PanelLayout.blocks(items))
+        assertFalse(PanelItem.ADAPTIVE in PanelLayout.hidden(items))
+    }
+
     @Test fun nothingSavedIsTheDefault() {
         assertEquals(PanelLayout.DEFAULT, PanelLayout.parse(null))
         assertEquals(PanelLayout.DEFAULT, PanelLayout.parse(PanelLayout.serialize(PanelLayout.DEFAULT)))

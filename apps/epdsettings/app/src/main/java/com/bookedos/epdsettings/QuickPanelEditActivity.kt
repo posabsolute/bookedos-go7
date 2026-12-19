@@ -59,6 +59,7 @@ class QuickPanelEditActivity : Activity() {
         PanelItem.POWER -> R.drawable.ic_tile_power
         PanelItem.SETTINGS -> R.drawable.ic_qp_settings
         PanelItem.NIGHT -> R.drawable.ic_qp_invert
+        PanelItem.ADAPTIVE -> R.drawable.ic_qp_refresh
         PanelItem.INK -> R.drawable.ic_qp_sliders
         PanelItem.ADJUST -> R.drawable.ic_qp_wrench
         PanelItem.ALERTS -> R.drawable.ic_qp_bell
@@ -209,7 +210,8 @@ class QuickPanelEditActivity : Activity() {
     private fun buildAddRows() {
         addList.removeAllViews()
         val rows = mutableListOf<AddRow>()
-        val more = PanelLayout.hidden(items)
+        val supported = bridgeState(this)["adaptive_mode_supported"] == "1"
+        val more = PanelLayout.hidden(items).filter { supported || it != PanelItem.ADAPTIVE }
         if (more.isNotEmpty()) {
             settingsCaps = caps("SETTINGS").also { addList.addView(it) }
             more.forEachIndexed { i, item ->

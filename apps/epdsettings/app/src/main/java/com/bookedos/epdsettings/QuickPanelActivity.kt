@@ -142,6 +142,14 @@ class QuickPanelActivity : Activity() {
         PanelItem.WIFI -> tile(item, R.drawable.ic_qp_wifi, { wifiOn().let { it to if (it) wifiName() else "Off" } }, { open(Settings.ACTION_WIFI_SETTINGS) }) { ask(if (wifiOn()) "wifi 0" else "wifi 1") }
         PanelItem.BLUETOOTH -> tile(item, R.drawable.ic_qp_bt, { btOn().let { it to if (it) "On" else "Off" } }, { openBt() }) { ask(if (btOn()) "bt 0" else "bt 1") }
         PanelItem.AIRPLANE -> tile(item, R.drawable.ic_qp_plane, { airplane().let { it to if (it) "On" else "Off" } }) { ask(if (airplane()) "airplane 0" else "airplane 1") }
+        PanelItem.ADAPTIVE -> tile(item, R.drawable.ic_qp_refresh, { config.adaptiveMode to "" }) {
+            val result = ConfigStore.editStock(this) { c -> c.copy(adaptiveMode = !c.adaptiveMode) }
+            if (result?.applied == true) {
+                config = config.copy(adaptiveMode = result.file.adaptiveMode)
+            } else {
+                android.widget.Toast.makeText(this, "Could not save Adaptive", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
         PanelItem.CLEAN -> tile(item, R.drawable.ic_tile_clean, { false to "" }) { Store.touchRefresh(this) }
         PanelItem.EINK -> tile(item, R.drawable.ic_drop, {
             false to (front()?.let { p -> label(p) } ?: "Device")
@@ -532,7 +540,8 @@ class QuickPanelActivity : Activity() {
             setOnClickListener { UpdateNotice.open(this@QuickPanelActivity); finish() }
         }.also { page.addView(it) }
         paintNotice(UpdateNotice.last(this))
-        val items = PanelLayout.load(this)
+        val supported = bridgeState(this)["adaptive_mode_supported"] == "1"
+        val items = PanelLayout.load(this).filter { supported || it != PanelItem.ADAPTIVE.key }
         hasAppTiles = items.any { it.startsWith(PanelLayout.APP_TILE) }
         if (landscape) {
             // side by side: the rows left, the tiles right, each in its own order
