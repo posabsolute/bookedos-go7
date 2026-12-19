@@ -15,13 +15,22 @@ It allows one full GC16 submission on an eligible light transition. The
 the bottom swipe. The bridge abandons that opportunity after 500 ms of
 continued contact. A missed opportunity falls back to normal painting.
 
-A launcher tap may change the display buffer just before focus. Compare
-the source and incoming 8 × 8 block averages before accepting an early
-frame. A pressed icon alone should never trigger the full pass.
+At touch-down the bridge saves the previous grid of 8 × 8 block averages.
+It requires changes across at least three regions of the screen, excluding
+the top and bottom bars. It compares the incoming image to shifted and
+scaled versions of the old one to catch a moving window. Similar-looking
+destinations may skip the flash.
+
+Just before submission, check the plane, buffer and samples from the
+live image again. A reused buffer can contain the old picture. If the
+check fails, only a fresh candidate within the original window can
+qualify. Never queue another full for this transition. A white wipe
+would risk an extra pulse.
 
 For two seconds after the first large redraw, suppress redundant
 automatic redraws. Preserve actual destination changes as partial
-updates. A new touch or key ends the guard. Manual requests, repairs,
+updates. Reject large automatic corrections that closely match the
+outgoing picture again. A new touch or key ends the guard. Manual requests, repairs,
 protected screens and pen input retain their own handling.
 
 For large corrections, score the old and new tones in the grid. The
@@ -53,4 +62,6 @@ old image returning, and missing destination content. Compare a slow drag
 and a fling on a cover grid and a text list. Check page turns, manual
 clean, sleep and wake. Toggle off and confirm the previous profile returns.
 Test both switch positions across reboot. A single recorded full request
-does not prove a single visible pulse.
+does not prove a single visible pulse. Android screen recordings capture
+the composed frames. To check whether a recognizable old image appears
+during the physical fade, observe the glass or record it externally.

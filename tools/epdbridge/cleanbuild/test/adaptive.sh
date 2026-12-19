@@ -13,7 +13,7 @@ sed '
   /^static int detect_merge(void) {/s/{/{ return 1;/
   /^static int plot_fb(void) {/s/{/{ return 1;/
   /^static int plane_mostly_dark(.*) {/s/{/{ return test_dark;/
-  /^    double ti0 = now();$/s/^/    if (quick_sending) test_time += test_prepare_s; /
+  /^    double ti0 = now();$/s/^/    if (quick_sending) { prepare_plane(); test_time += test_prepare_s; } /
   s/int r = ioctl(fd, CMD_UPDATE, u);/int r = mock_update(u);/
 ' epdbridge.c > "$work/fixture.c"
 test "$(grep -c 'int r = mock_update' "$work/fixture.c")" -eq 1

@@ -64,6 +64,8 @@ static struct quick_switch {
     double focus, checked_frame, redraw_at;
     int rotation, spent, have_grid, from_home, wait_lift, probed;
     double release;
+    uint32_t plane, buffer;
+    int recheck;
 } quick;
 static int light_big(unsigned w, unsigned h, unsigned sw, unsigned sh);
 static void quick_focus(const char *pkg);
@@ -10096,7 +10098,7 @@ static int scroll_shaded(unsigned l, unsigned top, unsigned w, unsigned h) {
 }
 /* Snapshot the detector grid at touch-down to distinguish real launcher
    handoff damage from a pressed icon. This estimates the source image. */
-static unsigned char switch_before[sizeof cur_blk];
+static unsigned char switch_before[sizeof cur_blk], quick_grid[sizeof cur_blk];
 static double switch_down;
 static int switch_rotation;
 static unsigned switch_serial;
@@ -10115,12 +10117,106 @@ static int quick_source_known(void) {
     return switch_down > 0 && switch_down == touch_down_at &&
         switch_rotation == PANEL_ROT && have_prev && BW <= BW_MAX && BH <= BH_MAX;
 }
+/* Compare the content area, leaving room for status and navigation bars.
+   A pressed icon, clock or a single wide toolbar can dirty a large rectangle.
+   Look for changes in independent parts of the picture. */
 static int quick_source_changed(void) {
-    int n = 0;
-    for (int i = 0; i < BW * BH; i++)
-        n += abs((int)switch_before[i] - cur_blk[i]) >= 24;
-    return n * 16 >= BW * BH;
+    int n = 0, cells[9] = {0}, regions_changed = 0;
+    for (int y = 8; y < BH - 8; y++) for (int x = 0; x < BW; x++) {
+        int i = y * BW + x;
+        if (abs((int)switch_before[i] - cur_blk[i]) < 24) continue;
+        cells[(y * 3 / BH) * 3 + x * 3 / BW]++;
+        n++;
+    }
+    int area = BW * (BH - 16);
+    for (int i = 0; i < 9; i++) regions_changed += cells[i] * 300 >= area;
+    return n * 16 >= area && regions_changed >= 3;
 }
+
+/* A moving task can change almost every block while retaining the same
+   image. Match the old pattern after translation or a centred shrink.
+   The correlation ignores uniform changes in brightness. Low-contrast
+   sources and flat targets do not supply evidence of an animation. */
+static int quick_matches_task(int scale, int dx, int dy) {
+    double a = 0, b = 0, aa = 0, bb = 0, ab = 0;
+    int n = 0;
+    for (int y = 10; y < BH - 10; y += 4) {
+        int v = ((2*y+1-BH) * scale + BH*100) / 200 + dy;
+        if (v < 8 || v >= BH - 8) continue;
+        for (int x = 4; x < BW - 4; x += 4) {
+            int u = ((2*x+1-BW) * scale + BW*100) / 200 + dx;
+            if (u < 0 || u >= BW) continue;
+            int s = switch_before[y*BW+x], d = cur_blk[v*BW+u];
+            a += s; b += d; aa += s*s; bb += d*d; ab += s*d; n++;
+        }
+    }
+    double va = n*aa - a*a, vb = n*bb - b*b, cov = n*ab - a*b;
+    return n >= 128 && va > 100.0*n*n && vb > 64.0*n*n && cov > 0 &&
+           cov*cov > .60*va*vb;
+}
+static int quick_moving_task(void) {
+    static const int offsets[] = {-12,-8,-4,-2,-1,0,1,2,4,8,12};
+    for (unsigned i = 0; i < sizeof offsets / sizeof *offsets; i++) {
+        int d = offsets[i];
+        if (quick_matches_task(100, 0, d) || (d && quick_matches_task(100, d, 0))) return 1;
+    }
+    for (int scale = 95; scale >= 50; scale -= 5)
+        for (int dy = -4; dy <= 4; dy += 4)
+            if (quick_matches_task(scale, 0, dy)) return 1;
+    return 0;
+}
+
+/* A late automatic partial may contain the old app with a different
+   status bar. Compare it to BOTH pictures so a new control on the
+   destination still gets through. */
+static int quick_reverts_source(void) {
+    int old = 0, dest = 0, different = 0;
+    for (int i = 8 * BW; i < (BH - 8) * BW; i++) {
+        if (abs((int)switch_before[i] - quick_grid[i]) < 24) continue;
+        different++;
+        old += abs((int)switch_before[i] - cur_blk[i]) <= 10;
+        dest += abs((int)quick_grid[i] - cur_blk[i]) <= 10;
+    }
+    if (different < BW*BH/50 || dest * 2 >= different) return 0;
+    return old * 10 >= different * 9 || quick_moving_task();
+}
+
+struct quick_sample {
+    uint32_t plane, buffer;
+    int n, changed, previous, mismatch;
+};
+
+/* Read a sparse set of complete 8x8 blocks from the live mapping.
+   Do not advance prev_blk or consume pending damage while checking it.
+   Invalidate the sampled rows even on a reused dma-buf. */
+static int quick_sample_plane(struct quick_sample *s) {
+    if (!plot_fb() || !fb_map || !fb_mapped_id || !fb_plane_id ||
+        fb_w < SCREEN_W || fb_h < SCREEN_H || fb_pitch < (unsigned)SCREEN_W*4 ||
+        fb_len / fb_pitch < SCREEN_H) return 0;
+    s->plane = fb_plane_id; s->buffer = fb_mapped_id;
+    fb_sync(1, 0);
+    for (int y = 10; y < BH - 8; y += 12) {
+        const unsigned char *row = fb_map + (size_t)y * BLK * fb_pitch;
+        cache_flush_inval(row, (size_t)BLK * fb_pitch);
+        for (int x = 3; x < BW; x += 8) {
+            unsigned sum = 0;
+            for (int j = 0; j < BLK; j++) {
+                const unsigned char *p = row + (size_t)j * fb_pitch + x * BLK * 4;
+                for (int k = 0; k < BLK; k++, p += 4) sum += p[0] + p[1] + p[2];
+            }
+            int i = y*BW+x, level = sum / (BLK*BLK*3);
+            s->n++;
+            s->mismatch += abs(level - cur_blk[i]) >= 24;
+            if (abs((int)switch_before[i] - cur_blk[i]) >= 24) {
+                s->changed++;
+                s->previous += abs(level - switch_before[i]) <= 10;
+            }
+        }
+    }
+    fb_sync(0, 0);
+    return plot_fb() && s->plane == fb_plane_id && s->buffer == fb_mapped_id;
+}
+
 /* The first full pass can deliberately drive unchanged paper black.
    Keep adaptive scoring for changed destination pixels in partial mode. */
 static int quick_grid_wave(const unsigned char *source, int fallback) {
@@ -10160,7 +10256,6 @@ static int quick_auto_redraw(void) {
 /* Copy the detector's 8x8 intensity grid, never an app screenshot. The
    most recent scan alone cannot distinguish a repeated redraw from the
    destination replacing an in-flight gesture. */
-static unsigned char quick_grid[sizeof cur_blk];
 static int quick_partial_window(double t) {
     return quick.focus && quick.redraw_at && t >= quick.redraw_at &&
         t < quick.redraw_at + QUICK_REDRAW_S && !quick_sending &&
@@ -10215,11 +10310,10 @@ static int quick_launch_reset(const struct ering_slot *r) {
 static int quick_drop_redraw(double t, int full, unsigned l, unsigned y, unsigned w, unsigned h) {
     if (!quick_partial_window(t) || !light_big(w, h, SCREEN_W, SCREEN_H)) return 0;
     struct ebc_update box = {.left = l, .top = y, .width = w, .height = h};
-    /* A late source buffer must not put the previous page back over
-       the destination. Limit this to an exact return during the guard. */
-    if (!full && quick.have_grid && quick_source_known() &&
-        !memcmp(switch_before, cur_blk, BW * BH) &&
-        memcmp(quick_grid, switch_before, BW * BH)) return 1;
+    if (!full && quick.have_grid && quick_source_known() && quick_reverts_source()) {
+        if (cfg_send_trace) sc_note("handoff %.6f blocked source partial", quick.focus);
+        return 1;
+    }
     if (!full && quick_changed(&box)) return 0;
     if (cfg_send_trace) fprintf(stderr, "epdbridge: switch_flash skipped redraw %u,%u %ux%u full=%d after %.1f ms\n",
                                 l, y, w, h, full, (t - quick.redraw_at) * 1000);
@@ -10334,10 +10428,9 @@ static void quick_tick(double t, int scanned) {
     if (!light_big(rw, rh, SCREEN_W, SCREEN_H)) {
         return;
     }
-    /* A launcher tap can deliver the new buffer just before focus.
-       Reject a pressed icon or a stale scan even if pending spans the panel. */
-    if (before_focus || probe || quick_source_known()) {
-        if (!quick_source_known() || !quick_source_changed()) return;
+    if (!quick_source_known() || !quick_source_changed() || quick_moving_task()) {
+        if (cfg_send_trace) sc_note("handoff %.6f rejected candidate known=%d", quick.focus, quick_source_known());
+        return;
     }
     /* A rejected compositor frame is not a submission. On launcher
        handoff allow a newer light frame inside the original deadline.
@@ -10357,11 +10450,20 @@ static void quick_tick(double t, int scanned) {
        three more full-plane cache invalidations on the same buffer.
        A different buffer or a fresh compositor picture still gets checked. */
     uint32_t checked = fb_mapped_id;
+    quick.plane = fb_plane_id;
+    quick.buffer = checked;
+    quick.recheck = 0;
     quick_light_checked = checked && plot_fb() && checked == fb_mapped_id &&
         !(__atomic_load_n(&qcap_state, __ATOMIC_ACQUIRE) == 2 && start - qcap_at < 1.0);
     quick_sending = light_sending = 1;
     int rc = refresh_rect(wave, 1, 0, 0, SCREEN_W, SCREEN_H);
     quick_sending = light_sending = quick_light_checked = 0;
+    /* A changed plane rejected before submission costs no controller
+       pass. Only a fresh scan inside the original window may try again. */
+    if (quick.recheck && quick_active() && !quick_missed(now())) {
+        quick.spent = 0;
+        dirty = pending = 1;
+    }
     if (cfg_send_trace) fprintf(stderr, "epdbridge: switch_flash wave=%d %.6f focus_delta_ms=%.1f rc=%d\n",
             wave, start, (start - quick.focus) * 1000, rc);
     if (rc != 0) return;
@@ -11173,7 +11275,19 @@ static int refresh_rect(int wave, int full, unsigned left, unsigned top, unsigne
     double ti0 = now();
     /* The source and darkness checks can themselves take several frames.
        Reject stale work here, before an ioctl can put it on the panel. */
-    int r = quick_sending && (!quick_active() || quick_missed(ti0)) ? -2 : eng_ioctl_update(&u);
+    struct quick_sample sample = {0};
+    if (quick_sending && quick_active() && !quick_missed(ti0)) {
+        quick.recheck = !quick_sample_plane(&sample) ||
+            sample.plane != quick.plane || sample.buffer != quick.buffer ||
+            sample.changed < 6 || sample.previous * 4 >= sample.changed ||
+            sample.mismatch * 20 > sample.n;
+    }
+    int r = quick_sending && (quick.recheck || !quick_active() || quick_missed(now()))
+        ? -2 : eng_ioctl_update(&u);
+    if (quick_sending && cfg_send_trace)
+        sc_note("handoff %.6f frame=%u/%u live=%u/%u n=%d changed=%d old=%d mismatch=%d reject=%d rc=%d cost=%.2f",
+            quick.focus, quick.plane, quick.buffer, sample.plane, sample.buffer, sample.n,
+            sample.changed, sample.previous, sample.mismatch, quick.recheck, r, (now()-ti0)*1000);
     status_forget(); ring_ms[1] = (now() - ti0) * 1000;   /* the driver copies the frame during the ioctl */
     if (!r && quick_delta && !dark_wave && quick.have_grid && have_prev) {
         for (unsigned y = (u.top + BLK - 1) / BLK; y < BH && (y + 1) * BLK <= u.top + u.height; y++)

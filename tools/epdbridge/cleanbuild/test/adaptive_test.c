@@ -4,6 +4,8 @@ struct ebc_update;
 static int test_busy, test_dark;
 static double test_time, test_prepare_s;
 static int mock_update(struct ebc_update *u);
+static void prepare_plane(void);
+static int use_live_fixture, flip_at_send;
 static int calls, refuse;
 #define HOME_LAUNCHER "com.android.launcher3"
 #define main unused_daemon_main
@@ -18,6 +20,18 @@ static int mock_update(struct ebc_update *u) {
     return refuse ? -1 : 0;
 }
 
+static unsigned char pixels[SCREEN_MAX * SCREEN_MAX * 4];
+static void paint_plane(const unsigned char *grid) {
+    fb_map = pixels;
+    fb_w = SCREEN_W; fb_h = SCREEN_H;
+    fb_len = sizeof pixels; fb_pitch = fb_w*4;
+    for (int y = 0; y < SCREEN_H; y++) for (int x = 0; x < BW; x++)
+        memset(pixels + (size_t)y*fb_pitch + x*BLK*4, grid[(y/BLK)*BW+x], BLK*4);
+}
+static void prepare_plane(void) {
+    if (!use_live_fixture) paint_plane(cur_blk);
+    if (flip_at_send) { fb_mapped_id++; flip_at_send = 0; }
+}
 static void parse_settings(const char *text) {
     char path[] = "/tmp/adaptive-rule-XXXXXX";
     int fd = mkstemp(path);
@@ -47,6 +61,12 @@ static void switch_input(double t, int edge) {
     rw = SCREEN_W; rh = SCREEN_H;
     last_frame = edge ? t-.049 : t;
     assert(!quick_active());
+    /* Supply a fresh, known pair for the existing scheduling tests. */
+    fb_plane_id = 8; fb_mapped_id = 9;
+    have_prev = 1;
+    memset(prev_blk, 185, sizeof prev_blk);
+    memset(cur_blk, 247, sizeof cur_blk);
+    quick_source(touch_down_at);
 }
 static void replay_switch_flash(void) {
     calls = refuse = 0;
@@ -92,13 +112,16 @@ static void replay_switch_flash(void) {
     switch_input(510, 0);
     switch_to("org.example.reader");
     assert(stock_cur == STOCK_REGAL);
+    memcpy(cur_blk, switch_before, sizeof cur_blk);
     last_frame -= .29;
     quick_tick(now(), 0);
     last_frame = test_time += .01;
+    cur_blk[0] = 12;
     rw = rh = 48;
     quick_tick(now(), 0);
     rw = SCREEN_W; rh = SCREEN_H;
     last_frame = test_time += .03;
+    memset(cur_blk, 247, sizeof cur_blk);
     test_busy = 1;
     quick_tick(now(), 0);
     assert(calls == 1 && pending);
@@ -366,6 +389,7 @@ static void replay_handoff(void) {
     t_vert = t_moved = 0;
     switch_input(671, 0);
     memset(prev_blk, 255, sizeof prev_blk);
+    memset(cur_blk, 255, sizeof cur_blk);
     quick_source(touch_down_at);
     switch_to("org.example.other");
     last_frame = test_time-.026;
@@ -387,6 +411,7 @@ static void replay_handoff(void) {
     assert(calls == 5 && record[4].update_mode && record[4].waveform_mode == WAVE_GC16);
     strcpy(fg_pkg, HOME_LAUNCHER);
     switch_input(677, 0);
+    memset(cur_blk, 90, sizeof cur_blk);
     quick_source(touch_down_at);
     switch_to("org.example.other");
     test_dark = 1;
@@ -512,6 +537,104 @@ static void replay_adaptive_scroll(void) {
     puts("Adaptive scroll replay passed for shaded areas, text, lift, exclusions and tap counts.");
 }
 
+/* Strong spatial patterns approximate a left-side grid of covers and
+   a right-side destination. No captured content is needed. */
+static void replay_candidate(void) {
+    static unsigned char source[sizeof cur_blk], target[sizeof cur_blk];
+    memset(source, 249, sizeof source);
+    memset(target, 249, sizeof target);
+    for (int y = 12; y < BH-10; y++) for (int x = 6; x < BW-6; x++) {
+        if (x < BW/2 && (x%22) < 16 && (y%33) < 25) source[y*BW+x] = 44;
+        if (x >= BW/2 && (y%13) < 7) target[y*BW+x] = 89;
+    }
+    parse_settings("adaptive_mode=1\nstock_other=regal\n");
+    calls = 0;
+    strcpy(fg_pkg, "org.example.library");
+    switch_input(710, 1);
+    memcpy(prev_blk, source, sizeof source);
+    quick_source(touch_down_at);
+    switch_to(HOME_LAUNCHER);
+    use_live_fixture = 1;
+    /* A changed clock and an icon do not make a new destination. */
+    memcpy(cur_blk, source, sizeof source);
+    memset(cur_blk, 12, BW*6);
+    cur_blk[BW*50+20] ^= 96;
+    last_frame = test_time += .006;
+    quick_tick(now(), 1);
+    assert(!calls && !quick.spent && pending);
+    /* A translation or shrink passes the old area test. */
+    for (int scale = 100; scale >= 60; scale -= 10) {
+        memset(cur_blk, 249, sizeof cur_blk);
+        for (int y=0; y<BH; y++) for (int x=0; x<BW; x++) {
+            int v = ((2*y+1-BH)*100 + BH*scale) / (2*scale) - (scale == 100 ? 8 : 0);
+            int u = ((2*x+1-BW)*100 + BW*scale) / (2*scale);
+            if (v >= 0 && v < BH && u >= 0 && u < BW)
+                cur_blk[y*BW+x] = source[v*BW+u];
+        }
+        assert(quick_source_changed() && quick_moving_task());
+        paint_plane(cur_blk);
+        last_frame = test_time += .005;
+        quick_tick(now(), 1);
+        assert(!calls && !quick.spent && pending);
+    }
+    /* The candidate is B but the controller would still read A. */
+    memcpy(cur_blk, target, sizeof target);
+    paint_plane(source);
+    unsigned serial = switch_serial_counter;
+    last_frame = test_time += .009;
+    quick_tick(now(), 1);
+    assert(!calls && quick.recheck && !quick.spent && pending && dirty &&
+           serial == switch_serial_counter);
+    /* Same candidate, buffer swapped while preparing it. */
+    paint_plane(target);
+    flip_at_send = 1;
+    last_frame = test_time += .008;
+    quick_tick(now(), 1);
+    assert(!calls && quick.recheck && !quick.spent && serial == switch_serial_counter);
+    /* A fresh destination inside the original budget can still win. */
+    last_frame = test_time += .011;
+    quick_tick(now(), 1);
+    assert(calls == 1 && record[0].update_mode == UPD_FULL && quick.spent &&
+           !quick.recheck && serial+1 == switch_serial_counter && !pending);
+    /* Keep B through an automatic split redraw of A and a noisy clock.
+       A genuine control repaint on B must still arrive. */
+    settled_send = 1;
+    int saved_bands = bands;
+    bands = 8; busy_until = 0;
+    test_time += .65;
+    memcpy(cur_blk, source, sizeof source);
+    memset(cur_blk, 17, BW*6);
+    cur_blk[BW*140+38] ^= 77;
+    assert(!refresh(WAVE_GC16, 0) && calls == 1);
+    memcpy(cur_blk, target, sizeof target);
+    cur_blk[BW*98+107] = 0;
+    assert(!refresh_rect(WAVE_GC16, 0, 0, 0, SCREEN_W, SCREEN_H));
+    assert(calls == 2 && !record[1].update_mode);
+    bands = saved_bands; settled_send = 0;
+    /* No trustworthy reference or mapping means no speculative full. */
+    switch_input(714, 0);
+    switch_down = 0;
+    switch_to("org.example.reader");
+    last_frame = test_time += .013;
+    quick_tick(now(), 1);
+    assert(calls == 2 && !quick.spent && pending);
+    last_frame = test_time += .11;
+    quick_tick(now(), 1);
+    assert(calls == 2 && quick.spent && pending);
+    switch_input(717, 1);
+    switch_to(HOME_LAUNCHER);
+    fb_len = 20;
+    last_frame = test_time += .03;
+    quick_tick(now(), 1);
+    assert(calls == 2 && quick.recheck && !quick.spent && pending);
+    paint_plane(cur_blk);
+    last_frame = test_time += .09;
+    quick_tick(now(), 1);
+    assert(calls == 2 && quick.spent && pending);
+    use_live_fixture = 0;
+    puts("Live source, animations, return, reused buffer, flip, late and missing frame replay passed.");
+}
+
 int main(void) {
     parse_settings("refresh_profile=experimental\nadaptive_mode=1\n");
     assert(quick_enabled && stock_forced && !cfg_refresh_experimental);
@@ -534,5 +657,6 @@ int main(void) {
     replay_handoff();
     replay_panel_exit();
     replay_adaptive_scroll();
+    replay_candidate();
     puts("Adaptive refresh replay passed.");
 }
